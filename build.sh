@@ -15,7 +15,7 @@ if [[ -z "$VERSION" ]]; then
   exit 1
 fi
 
-rm -rf "$DIST"
+rm -rf "$WORK"
 mkdir -p "$APP/Contents/MacOS"
 cp "$ROOT/helper/Info.plist" "$APP/Contents/Info.plist"
 plutil -replace CFBundleShortVersionString -string "$VERSION" "$APP/Contents/Info.plist"
@@ -35,7 +35,7 @@ xcrun swiftc \
   -framework AudioToolbox \
   -framework CoreAudio \
   -framework Speech \
-  "$ROOT/helper/Sources/main.swift" \
+  "$ROOT"/helper/Sources/*.swift \
   -o "$APP/Contents/MacOS/LiveSubtitleHelper"
 
 chmod +x "$APP/Contents/MacOS/LiveSubtitleHelper"

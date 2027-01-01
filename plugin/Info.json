@@ -11,7 +11,20 @@
   "preferenceDefaults": {
     "locale": "auto",
     "autoStart": false,
-    "subtitleTrackIntegration": true
+    "subtitleTrackIntegration": true,
+    "mode": "auto",
+    "pace": 2,
+    "cache": true,
+    "lines": 2,
+    "length": 24,
+    "gap": 650,
+    "linger": 2,
+    "stability": 130,
+    "arrows": true,
+    "fast": 3,
+    "slow": 0.5,
+    "hold": 300,
+    "skip": 5
   },
   "permissions": [
     "file-system",

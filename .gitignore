@@ -2,3 +2,6 @@ build/
 .DS_Store
 .claude/
 .serena/
+
+# Local diagnostics, audio fixtures and process samples
+/debug/

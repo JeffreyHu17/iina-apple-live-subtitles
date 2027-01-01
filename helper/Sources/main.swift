@@ -45,12 +45,27 @@ private func helperLog(_ message: String) {
     }
 }
 
+// One atomic batch at a time. IINA acknowledges by emptying the file.
+private var outgoing = [String]()
+private var partial: String?
+private func flushEvents(_ path: String) {
+    guard !outgoing.isEmpty || partial != nil else { return }
+    let url = URL(fileURLWithPath: path)
+    guard let data = try? Data(contentsOf: url), data.isEmpty else { return }
+    let batch = outgoing.prefix(12)
+    do {
+        try Data((batch.joined() + (partial ?? "")).utf8).write(to: url, options: .atomic)
+        outgoing.removeFirst(batch.count)
+        partial = nil
+    } catch { helperLog("Mailbox write failed: \(error)") }
+}
+
 private func emit(_ object: [String: Any]) {
     if let type = object["type"] as? String {
         // Partial captions can arrive many times per second. Do not duplicate
         // every one into the file log; SpeechEngine already samples callbacks.
         // This keeps long-video logging bounded and useful.
-        if type == "caption" {
+        if type == "caption" || type == "chunk" {
             if (object["final"] as? Bool) == true {
                 let count = (object["text"] as? String)?.count ?? 0
                 helperLog("emit final caption textChars=\(count)")
@@ -65,6 +80,12 @@ private func emit(_ object: [String: Any]) {
               var line = String(data: data, encoding: .utf8)
         else { return }
         line.append("\n")
+        if let path = args.mailbox {
+            if object["type"] as? String == "caption" { partial = line }
+            else { outgoing.append(line) }
+            flushEvents(path)
+            return
+        }
         FileHandle.standardOutput.write(line.data(using: .utf8)!)
         try? FileHandle.standardOutput.synchronize()
     }
@@ -73,13 +94,15 @@ private func emit(_ object: [String: Any]) {
 private func fail(_ message: String) -> Never {
     helperLog("fatal: \(message)")
     emit(["type": "error", "message": message])
-    usleep(120_000)
+    usleep(args.mailbox == nil ? 120_000 : 600_000)
     exit(1)
 }
 
 private struct Arguments {
+    var lookahead: Lookahead?
     var locale = "auto"
     var bundleID = "com.colliderli.iina"
+    var mailbox: String?
     var outputFIFO: String? = nil
 
     init() {
@@ -87,11 +110,19 @@ private struct Arguments {
         let args = CommandLine.arguments
         while i < args.count {
             switch args[i] {
+            case "--ahead" where i + 7 < args.count:
+                lookahead = Lookahead(source: args[i+1], stream: Int(args[i+2]) ?? -1,
+                    control: args[i+3], duration: Double(args[i+4]) ?? 0, pace: Double(args[i+5]) ?? 2,
+                    persistent: args[i+6] == "1", locale: args[i+7])
+                i += 8
             case "--locale" where i + 1 < args.count:
                 locale = args[i + 1]
                 i += 2
             case "--bundle-id" where i + 1 < args.count:
                 bundleID = args[i + 1]
+                i += 2
+            case "--mailbox" where i + 1 < args.count:
+                mailbox = args[i+1]
                 i += 2
             case "--output-fifo" where i + 1 < args.count:
                 outputFIFO = args[i + 1]
@@ -157,9 +188,15 @@ private final class SpeechEngine: @unchecked Sendable {
     private var recognitionCallbacks: UInt64 = 0
     private var watchdogGeneration: Int = 0
 
+    private var pendingAudio: [AVAudioPCMBuffer] = []
+
     func append(_ buffer: AVAudioPCMBuffer) {
         queue.async { [weak self] in
-            guard let self, let request = self.request else { return }
+            guard let self else { return }
+            guard let request = self.request else {
+                if self.pendingAudio.count < 100 { self.pendingAudio.append(buffer) }
+                return
+            }
             self.appendedBuffers += 1
             self.appendedFrames += UInt64(buffer.frameLength)
             if self.appendedBuffers == 1 {
@@ -217,7 +254,10 @@ private final class SpeechEngine: @unchecked Sendable {
                         helperLog("Speech callback #\(self.recognitionCallbacks): final=\(result.isFinal), textChars=\(text.count)")
                     }
                     if !text.isEmpty {
-                        emit(["type": "caption", "text": text, "final": result.isFinal])
+                        let words = Word.words(result.bestTranscription)
+                        let payload = words.map { ["text": $0.text, "start": $0.start, "end": $0.end] as [String: Any] }
+                        emit(["type": "caption", "text": text, "final": result.isFinal,
+                              "serial": myGeneration, "words": payload])
                     }
                 }
 
@@ -232,6 +272,9 @@ private final class SpeechEngine: @unchecked Sendable {
                 }
             }
         }
+
+        for buffer in pendingAudio { newRequest.append(buffer) }
+        pendingAudio.removeAll(keepingCapacity: true)
 
         // Diagnostic watchdog: audio can be arriving from the Core Audio process tap while
         // the Speech request accidentally receives zero/invalid frames. Logging the
@@ -620,7 +663,7 @@ private final class CoreAudioProcessCapture: @unchecked Sendable {
             for channel in 0..<channelCount {
                 let samples = channels[channel]
                 for i in 0..<count {
-                    let v = samples[i]
+                    let v = samples[i * owned.stride]
                     let a = abs(v)
                     if a > peak { peak = a }
                     sumSquares += Double(v * v)
@@ -757,6 +800,24 @@ if let fifo = args.outputFIFO {
     }
 }
 
+private let delivery = DispatchSource.makeTimerSource(queue: outputQueue)
+if let path = args.mailbox {
+    var ticks = 0
+    var blocked = 0
+    delivery.schedule(deadline: .now(), repeating: .milliseconds(120), leeway: .milliseconds(25))
+    delivery.setEventHandler {
+        ticks += 1
+        if !FileManager.default.fileExists(atPath: path) { exit(0) }
+        if ticks % 40 == 0 {
+            blocked = outgoing.isEmpty ? 0 : blocked + 1
+            if blocked > 6 { exit(0) }
+            outgoing.append("{\"type\":\"heartbeat\"}\n")
+        }
+        flushEvents(path)
+    }
+    delivery.resume()
+}
+
 Task {
     emit(["type": "pid", "pid": ProcessInfo.processInfo.processIdentifier])
     emit([
@@ -780,6 +841,17 @@ Task {
     }
 
     do {
+        if let ahead = args.lookahead {
+            do {
+                try await ahead.run(send: emit)
+                outputQueue.sync {}
+                exit(0)
+            } catch {
+                helperLog("Lookahead failed: \(error.localizedDescription)")
+                if CommandLine.arguments.contains("--ahead-only") { fail(error.localizedDescription) }
+                emit(["type":"fallback"])
+            }
+        }
         let speech = try SpeechEngine(localeIdentifier: args.locale)
         try speech.start()
         let capture = CoreAudioProcessCapture(targetBundleID: args.bundleID, speech: speech)

@@ -11,8 +11,8 @@ const AUTO_MAX_VISIBLE_CHARS = 180;
 let enabled = false;
 let helperPid = null;
 let helperGeneration = 0;
-let stdoutBuffer = "";
-let activeFIFO = null;
+let lastMessage = 0;
+let mailbox = null;
 let lastCaption = "";
 let lastFinal = true;
 let liveTrackId = null;
@@ -159,7 +159,11 @@ function rendererMessage(name, args = []) {
   // single delayed duplicate makes the first caption reliable without adding
   // polling, files or a persistent queue. Replacing the same overlay is cheap.
   if (!wasLoaded) {
-    setTimeout(() => rawRendererMessage(name, args), 120);
+    setTimeout(() => {
+      if (name === "als-caption" && args[0] !== lastCaption) return;
+      if (name === "als-clear" && lastCaption) return;
+      rawRendererMessage(name, args);
+    }, 120);
   }
   return true;
 }
@@ -181,7 +185,7 @@ function renderCaption(text, isFinal) {
     rendererMessage("als-clear");
     return;
   }
-  rendererMessage("als-caption", [value, isFinal ? "1" : "0"]);
+  rendererMessage("als-caption", [value, isFinal ? "1" : "0", setting("lines", 2, 1, 3)]);
 }
 
 function clearCaption() {
@@ -204,10 +208,13 @@ function isPlaybackActive() {
 function syncRecognizerToPlayback() {
   if (!enabled) return;
   if (isPlaybackActive()) {
-    if (!helperPid && !helperStarting) launchHelper();
-  } else if (helperPid || helperStarting || activeFIFO) {
+    if (!helperPid && !helperStarting) {
+      if (lastCaption) clearCaption();
+      launchHelper();
+    }
+  } else if (!aheadControl && (helperPid || helperStarting || mailbox)) {
     // Pause releases the Core Audio tap and Speech task, but the renderer keeps
-    // lastCaption frozen until new speech arrives after playback resumes.
+    // lastCaption frozen until playback resumes.
     stopHelper();
   }
 }
@@ -230,7 +237,7 @@ function parseHelperLine(line, generation) {
   if (msg.type === "ready") {
     helperPid = Number(msg.pid);
     helperStarting = false;
-    if ((!enabled || !isPlaybackActive()) && helperPid) {
+    if ((!enabled || (!aheadControl && !isPlaybackActive())) && helperPid) {
       utils.exec("/bin/kill", [String(helperPid)]).catch(() => {});
       return;
     }
@@ -238,19 +245,32 @@ function parseHelperLine(line, generation) {
     return;
   }
 
+  if (msg.type === "chunk" && aheadControl) {
+    chunks.set(msg.index, segmentWords(msg.words));
+    updateTimeline();
+    return;
+  }
+  if (msg.type === "fallback") {
+    closeAhead();
+    clearCaption();
+    showStatus("预识别不可用，已切换到实时识别");
+    if (!isPlaybackActive()) stopHelper();
+    return;
+  }
   if (msg.type === "caption") {
     if (!enabled || !isPlaybackActive()) return;
     captionMessagesReceived += 1;
     if (captionMessagesReceived <= 3) {
       console.log(`Live caption received #${captionMessagesReceived}: chars=${String(msg.text || "").length}, final=${!!msg.final}`);
     }
-    renderCaption(msg.text || "", !!msg.final);
+    liveCaption(msg);
     return;
   }
 
   if (msg.type === "error") {
     const message = msg.message || "helper error";
     console.error(`Live subtitle helper: ${message}`);
+    stop();
     showStatus(message);
     return;
   }
@@ -262,12 +282,20 @@ function parseHelperLine(line, generation) {
   }
 }
 
-function handleStdout(data, generation) {
-  if (generation !== helperGeneration) return;
-  stdoutBuffer += data;
-  const lines = stdoutBuffer.split("\n");
-  stdoutBuffer = lines.pop() || "";
-  for (const line of lines) parseHelperLine(line, generation);
+function readEvents() {
+  if (!mailbox) return;
+  const payload = file.read(mailbox, {});
+  if (!payload) {
+    if (Date.now() - lastMessage > (helperStarting ? 90000 : 30000)) {
+      stop();
+      showStatus("识别助手未响应，请重新开启字幕");
+    }
+    return;
+  }
+  lastMessage = Date.now();
+  const generation = helperGeneration;
+  file.write(mailbox, "");
+  for (const line of payload.split("\n")) parseHelperLine(line, generation);
 }
 
 async function launchHelper() {
@@ -275,11 +303,12 @@ async function launchHelper() {
   helperStarting = true;
   const generation = ++helperGeneration;
   helperPid = null;
-  stdoutBuffer = "";
+
 
   const helperApp = utils.resolvePath(HELPER_APP);
   if (!utils.fileInPath(helperApp)) {
     enabled = false;
+    helperStarting = false;
     toggleItem.selected = false;
     menu.forceUpdate();
     showStatus("LiveSubtitleHelper.app is not installed. Run build.sh first.");
@@ -288,28 +317,18 @@ async function launchHelper() {
 
   ensureRendererLoaded();
   const locale = String(pref("locale", "auto") || "auto");
-  const fifo = `/tmp/iina-apple-live-subtitles-${Date.now()}-${Math.floor(Math.random() * 1000000)}.fifo`;
-  activeFIFO = fifo;
-  showStatus("Starting Apple Live Subtitles…");
-
+  mailbox = "@tmp/als-events-" + Date.now() + "-" + Math.random().toString(36).slice(2);
+  lastMessage = Date.now();
   try {
-    await utils.exec("/usr/bin/mkfifo", [fifo]);
-
-    const readerPromise = utils.exec(
-      "/bin/cat",
-      [fifo],
-      undefined,
-      (chunk) => handleStdout(chunk, generation),
-      (chunk) => console.warn(`Live subtitle FIFO reader stderr: ${chunk}`)
-    );
-
+    file.write(mailbox, "");
+    const aheadArgs = prepareAhead();
     const launch = await utils.exec(
       "/usr/bin/open",
       [
         "-n", "-g", helperApp, "--args",
         "--locale", locale,
         "--bundle-id", "com.colliderli.iina",
-        "--output-fifo", fifo
+        "--mailbox", utils.resolvePath(mailbox), ...aheadArgs
       ]
     );
 
@@ -317,50 +336,24 @@ async function launchHelper() {
       throw new Error(`LaunchServices failed (${launch.status}): ${launch.stderr || launch.stdout || "unknown error"}`);
     }
 
-    const readerResult = await readerPromise;
-    if (generation !== helperGeneration) return;
-    helperPid = null;
-    helperStarting = false;
-
-    if (enabled) {
-      const suffix = readerResult.status === 0 ? "" : ` (reader ${readerResult.status})`;
-      const message = `Helper exited unexpectedly${suffix}. Check helper.log.`;
-      console.error(message);
-      showStatus(message);
-      enabled = false;
-      toggleItem.selected = false;
-      restorePreviousSubtitleTrack();
-      menu.forceUpdate();
-    }
   } catch (e) {
     if (generation !== helperGeneration) return;
-    helperPid = null;
-    helperStarting = false;
-    enabled = false;
-    toggleItem.selected = false;
-    restorePreviousSubtitleTrack();
-    menu.forceUpdate();
-    showStatus(`failed: ${e}`);
-  } finally {
-    if (generation === helperGeneration) helperStarting = false;
-    if (activeFIFO === fifo) activeFIFO = null;
-    try { await utils.exec("/bin/rm", ["-f", fifo]); } catch (_) {}
+    stop();
+    showStatus(String(e));
   }
 }
 
-async function stopHelper() {
-  const pid = helperPid;
-  const fifo = activeFIFO;
+function stopHelper() {
+  clearTimeout(seekTimer);
+  resetLive();
+  closeAhead();
   ++helperGeneration;
   helperPid = null;
   helperStarting = false;
-  stdoutBuffer = "";
-  activeFIFO = null;
-  if (pid) {
-    try { await utils.exec("/bin/kill", [String(pid)]); } catch (_) {}
-  }
-  if (fifo) {
-    try { await utils.exec("/bin/rm", ["-f", fifo]); } catch (_) {}
+  if (mailbox) {
+    const path = utils.resolvePath(mailbox);
+    mailbox = null;
+    utils.exec("/bin/rm", ["-f", path]).catch(e => console.warn(String(e)));
   }
 }
 
@@ -397,13 +390,17 @@ function stop(restoreTrack = true) {
 function restartAfterSeek() {
   if (!enabled) return;
   clearCaption();
+  if (aheadControl) {
+    previousPosition = -1;
+    updateTimeline();
+    return;
+  }
   if (!isPlaybackActive()) {
     stopHelper();
     return;
   }
-  stopHelper().then(() => {
-    if (enabled && isPlaybackActive()) setTimeout(launchHelper, 120);
-  });
+  stopHelper();
+  seekTimer = setTimeout(launchHelper, 160);
 }
 
 function openHelperLog() {
@@ -425,6 +422,7 @@ const toggleItem = menu.item("Apple Live Subtitles", () => {
 
 menu.addItem(toggleItem);
 menu.addItem(menu.item("Clear Live Subtitle", clearCaption));
+menu.addItem(menu.item("导出已预识别的字幕（SRT）…", exportSubtitles));
 menu.addItem(menu.item("Open Helper Log…", openHelperLog));
 menu.addItem(menu.item("Open Privacy Settings…", openPrivacySettings));
 
@@ -444,7 +442,7 @@ event.on("iina.file-loaded", () => {
   if (Boolean(pref("autoStart", false)) && !enabled) {
     setTimeout(() => start(true), 140);
   } else if (enabled) {
-    setTimeout(selectLiveSubtitleTrack, 140);
+    setTimeout(() => { if (enabled) { selectLiveSubtitleTrack(); syncRecognizerToPlayback(); } }, 140);
   }
 });
 
@@ -478,3 +476,215 @@ event.on("mpv.shutdown", () => {
   stopHelper();
   rawRendererMessage("als-remove");
 });
+
+// Preferences are read on each new gesture or caption.
+function setting(key, fallback, min, max) {
+  const n = Number(pref(key, fallback));
+  return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
+}
+
+let held = null;
+function releaseArrow(tap) {
+  if (!held) return;
+  const key = held;
+  held = null;
+  clearTimeout(key.timer);
+  if (key.original !== null) {
+    mpv.set("speed", key.original);
+    console.log("Arrow restore " + key.original);
+    if (tap) osd("恢复 " + key.original + "×");
+  } else if (tap) {
+    const seconds = key.direction * setting("skip", 5, 1, 120);
+    mpv.command("seek", [String(seconds), "relative"]);
+    osd((seconds > 0 ? "快进 " : "后退 ") + Math.abs(seconds) + " 秒");
+  }
+}
+
+if (iina.input) {
+  for (const direction of [-1, 1]) {
+    const name = direction > 0 ? "RIGHT" : "LEFT";
+    iina.input.onKeyDown(name, () => {
+      if (core.status.idle || !pref("arrows", true)) return false;
+      if (held && held.direction === direction) return true;
+      if (held) releaseArrow(false);
+      console.log("Arrow down " + name);
+      const key = { direction, original: null };
+      held = key;
+      key.timer = setTimeout(() => {
+        if (held !== key) return;
+        const speed = Number(mpv.getNumber("speed"));
+        if (!(speed > 0)) return;
+        key.original = speed;
+        const target = direction > 0 ? setting("fast", 3, 0.1, 16) : setting("slow", 0.5, 0.1, 16);
+        mpv.set("speed", target);
+        osd((direction > 0 ? "→ " : "← ") + target + "×");
+        console.log("Arrow hold " + name + " speed=" + mpv.getNumber("speed"));
+      }, setting("hold", 300, 100, 1500));
+      return true;
+    }, iina.input.PRIORITY_HIGH);
+    iina.input.onKeyUp(name, () => {
+      if (!held || held.direction !== direction) return false;
+      console.log("Arrow up " + name);
+      releaseArrow(true);
+      return true;
+    }, iina.input.PRIORITY_HIGH);
+  }
+  for (const name of ["iina.window-main.changed", "iina.window-will-close", "mpv.end-file", "mpv.shutdown"]) {
+    event.on(name, () => releaseArrow(false));
+  }
+}
+
+let aheadControl = null;
+let chunks = new Map();
+let liveTimer = null;
+let hideTimer = null;
+let seekTimer = null;
+let pendingLive = null;
+let previousPosition = -1;
+let liveSerial = "";
+let frozenPrefix = 0;
+
+function mediaTime() {
+  return Math.max(0, Number(mpv.getNumber("time-pos")) || 0);
+}
+
+function prepareAhead() {
+  if (pref("mode", "auto") === "live") return [];
+  try {
+    const path = mpv.getString("path");
+    const duration = Number(mpv.getNumber("duration"));
+    const audio = (mpv.getNative("track-list") || []).find(t => t.type === "audio" && t.selected);
+    if (!audio || audio.external) return [];
+    const stream = audio["ff-index"];
+    if (!path || !path.startsWith("/") || !(duration > 0) || !Number.isInteger(stream) ||
+        stream < 0) return [];
+    const control = "@tmp/als-" + Date.now() + "-" + Math.random().toString(36).slice(2);
+    file.write(control, String(mediaTime()));
+    const resolved = utils.resolvePath(control);
+    if (!resolved) return [];
+    aheadControl = control;
+    previousPosition = -1;
+    chunks.clear();
+    const pace = setting("pace", 2, 0, 4);
+    return ["--ahead", path, String(stream), resolved, String(duration), String(pace),
+      pref("cache", true) ? "1" : "0", String(pref("locale", "auto"))];
+  } catch (e) {
+    console.warn("Using live recognition: " + e);
+    return [];
+  }
+}
+
+function closeAhead() {
+  if (aheadControl) {
+    const path = utils.resolvePath(aheadControl);
+    utils.exec("/bin/rm", ["-f", path]).catch(e => console.warn(String(e)));
+  }
+  aheadControl = null;
+  chunks.clear();
+}
+
+// Count full-width characters as two columns. Preserve spaces supplied by Speech.
+function segmentWords(words) {
+  const gap = setting("gap", 650, 200, 2000) / 1000;
+  const limit = setting("length", 24, 8, 60) * 2;
+  const lifetime = setting("linger", 2, 0.4, 6);
+  const cues = [];
+  let cue, width = 0;
+  for (const word of words) {
+    const size = Array.from(word.text).reduce((n, c) => n + (c.codePointAt(0) > 255 ? 2 : 1), 0);
+    if (!cue || word.start - cue.end >= gap || word.start - cue.start >= 5 ||
+        width + size > limit || /[。！？!?；;.]\s*$/.test(cue.text) ||
+        (width >= limit * 0.55 && /[，,：:]\s*$/.test(cue.text))) {
+      cue = { start: word.start, end: word.end, text: "" };
+      cues.push(cue);
+      width = 0;
+    }
+    cue.text += word.text;
+    cue.end = word.end;
+    width += size;
+  }
+  return cues.map((c, i) => ({
+    start: c.start, text: c.text.trim(),
+    end: Math.min(c.end + lifetime, cues[i+1] ? cues[i+1].start : Infinity)
+  }));
+}
+
+function updateTimeline() {
+  if (!enabled || !aheadControl || core.status.idle) return;
+  const time = mediaTime();
+  if (Math.floor(time) !== previousPosition) {
+    file.write(aheadControl, String(time));
+    previousPosition = Math.floor(time);
+  }
+  const clock = time - (Number(mpv.getNumber("sub-delay")) || 0);
+  const index = Math.floor(clock / 6);
+  const current = chunks.get(index) || [];
+  const previous = chunks.get(index - 1) || [];
+  const cue = current.concat(previous).find(c => c.start <= clock && clock < c.end);
+  const text = cue ? cue.text : "";
+  if (text !== lastCaption) renderCaption(text, true);
+}
+setInterval(() => { readEvents(); updateTimeline(); }, 120);
+event.on("mpv.aid.changed", () => {
+  if (!enabled || !aheadControl) return;
+  clearCaption();
+  stopHelper();
+  seekTimer = setTimeout(launchHelper, 180);
+});
+
+function resetLive() {
+  clearTimeout(liveTimer);
+  clearTimeout(hideTimer);
+  liveTimer = hideTimer = pendingLive = null;
+  frozenPrefix = 0;
+  liveSerial = "";
+}
+
+function liveCaption(msg) {
+  if (liveSerial !== msg.serial) {
+    frozenPrefix = 0;
+    liveSerial = msg.serial;
+  }
+  const words = msg.words || [];
+  const cues = segmentWords(words.slice(frozenPrefix));
+  const latest = cues[cues.length - 1];
+  const text = words.length ? (latest ? latest.text : "") : msg.text;
+  if (!text) return;
+  if (pendingLive && pendingLive.serial === msg.serial && pendingLive.text === text &&
+      pendingLive.count === words.length) return;
+  pendingLive = { text, final: !!msg.final, count: words.length, serial: msg.serial };
+  clearTimeout(hideTimer);
+  if (liveTimer !== null) return;
+  liveTimer = setTimeout(() => {
+    liveTimer = null;
+    const item = pendingLive;
+    if (!enabled || !item || aheadControl) return;
+    if (item.text !== lastCaption) renderCaption(item.text, item.final);
+    hideTimer = setTimeout(() => {
+      if (!enabled || aheadControl || !isPlaybackActive()) return;
+      if (liveSerial === item.serial) frozenPrefix = item.count;
+      clearCaption();
+    }, setting("linger", 2, 0.4, 6) * 1000);
+  }, setting("stability", 130, 0, 500));
+}
+
+function srtTime(seconds) {
+  const ms = Math.round(seconds * 1000);
+  const pad = n => String(n).padStart(2, "0");
+  return pad(Math.floor(ms / 3600000)) + ":" + pad(Math.floor(ms / 60000) % 60) +
+    ":" + pad(Math.floor(ms / 1000) % 60) + "," + String(ms % 1000).padStart(3, "0");
+}
+
+function exportSubtitles() {
+  const cues = [];
+  for (const group of chunks.values()) cues.push(...group);
+  cues.sort((a, b) => a.start - b.start);
+  if (!cues.length) return showStatus("当前还没有可导出的预识别字幕");
+  const data = cues.map((cue, i) => {
+    const end = i + 1 < cues.length ? Math.min(cue.end, cues[i+1].start) : cue.end;
+    return [i + 1, srtTime(cue.start) + " --> " + srtTime(end), cue.text, ""].join("\n");
+  }).join("\n");
+  const path = "@data/subtitles-" + Date.now() + ".srt";
+  file.write(path, data);
+  utils.exec("/usr/bin/open", ["-R", utils.resolvePath(path)]).catch(e => showStatus(String(e)));
+}

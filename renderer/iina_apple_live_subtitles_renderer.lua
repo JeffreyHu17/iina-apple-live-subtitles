@@ -4,6 +4,7 @@ local overlay = mp.create_osd_overlay('ass-events')
 overlay.z = 20
 
 local last_text = ''
+local max_lines = 2
 local last_final = true
 
 local function get_number(name, fallback)
@@ -319,7 +320,7 @@ local function build_ass(text, is_final)
     else
         available_width = 2 * math.min(x - margin_x, res_x - margin_x - x)
     end
-    local wrapped = wrap_text(text, font_size, spacing, available_width, 3)
+    local wrapped = wrap_text(text, font_size, spacing, available_width, max_lines)
 
     overlay.res_x = res_x
     overlay.res_y = res_y
@@ -336,7 +337,8 @@ local function render()
     overlay:update()
 end
 
-mp.register_script_message('als-caption', function(text, final_flag)
+mp.register_script_message('als-caption', function(text, final_flag, lines)
+    max_lines = clamp(tonumber(lines) or 2, 1, 3)
     last_text = tostring(text or '')
     last_final = tostring(final_flag or '0') == '1'
     render()
